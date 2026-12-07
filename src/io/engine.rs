@@ -118,12 +118,12 @@ impl Engine {
 
     /// Drain all available CQEs, calling f for each one. Decrements the
     /// in-flight count per completion.
-    pub fn drain_cqes(&mut self, mut f: impl FnMut(u64, i32)) {
+    pub fn drain_cqes(&mut self, mut f: impl FnMut(u64, i32, u32)) {
         let mut cq = self.ring.completion();
         cq.sync();
         for cqe in cq {
             self.count = self.count.saturating_sub(1);
-            f(cqe.user_data(), cqe.result());
+            f(cqe.user_data(), cqe.result(), cqe.flags());
         }
     }
 
@@ -196,7 +196,7 @@ mod tests {
             engine.submit()?;
             let mut completed = [false; PROFILE_DEPTH];
             while engine.in_flight() != 0 {
-                engine.drain_cqes(|token, result| {
+                engine.drain_cqes(|token, result, flags| {
                     assert_eq!(result, PAGE_SIZE as i32, "short or failed I/O: {token}");
                     assert!((first as u64..(first + count) as u64).contains(&token));
                     let slot = token as usize - first;

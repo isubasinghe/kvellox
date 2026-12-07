@@ -68,14 +68,29 @@ where
 
     /// Insert a key-value pair into the cache.
     pub fn put(&mut self, key: K, value: V) {
+        self.put_with(key, value, |_| true);
+    }
+
+    /// Insert, allowing temporary overflow if no existing entry can be evicted.
+    /// The predicate controls eviction, not replacement of the same key.
+    /// Later insertions or `trim_with` reclaim overflow once entries are eligible.
+    pub fn put_with(
+        &mut self,
+        key: K,
+        value: V,
+        can_evict: impl Fn(&V) -> bool,
+    ) {
         if let Some(entry) = self.items.get_mut(&key) {
             entry.value = value;
             entry.freq = (entry.freq + 1).min(3);
+            self.trim_with(can_evict);
             return;
         }
 
         while self.items.len() >= self.capacity {
-            self.evict();
+            if !self.evict(&can_evict) {
+                break;
+            }
         }
 
         // Insert new item
@@ -91,6 +106,16 @@ where
             // Insert to Small
             self.small.push_back(key.clone());
             self.items.insert(key, Entry { value, freq: 0 });
+        }
+    }
+
+    /// Evict eligible entries until the target capacity is reached, or until
+    /// every remaining entry is protected. Does not change the target capacity.
+    pub fn trim_with(&mut self, can_evict: impl Fn(&V) -> bool) {
+        while self.items.len() > self.capacity {
+            if !self.evict(&can_evict) {
+                break;
+            }
         }
     }
 
@@ -113,35 +138,53 @@ where
         self.items.is_empty()
     }
 
-    fn evict(&mut self) {
+    fn evict(&mut self, can_evict: &impl Fn(&V) -> bool) -> bool {
         let small_threshold = self.capacity / 10;
+        // Visit each small entry at most once. Initially allow up to three
+        // counter decrements and one eviction attempt per main entry. These
+        // limits let us try the other queue when the preferred one is pinned.
+        let mut small_budget = self.small.len();
+        let mut main_budget = self.main.len().saturating_mul(4);
 
         loop {
-            if self.small.len() > small_threshold || (self.main.is_empty() && !self.small.is_empty()) {
-                if self.small.is_empty() {
-                    return;
-                }
+            let scan_small = small_budget > 0 && !self.small.is_empty();
+            let scan_main = main_budget > 0 && !self.main.is_empty();
+            if !scan_small && !scan_main {
+                return false;
+            }
 
+            if scan_small && (self.small.len() > small_threshold || !scan_main) {
+                small_budget -= 1;
                 let key = self.small.pop_front().unwrap();
-                let freq = self.items.get(&key).unwrap().freq;
+                let entry = self.items.get(&key).unwrap();
+                if !can_evict(&entry.value) {
+                    self.small.push_back(key);
+                    continue;
+                }
+                let freq = entry.freq;
 
                 if freq > 0 {
                     // Promote to Main
                     self.items.get_mut(&key).unwrap().freq = 0;
                     self.main.push_back(key);
+                    // A newly promoted, eligible entry must be reachable even
+                    // if the earlier main scan exhausted its budget.
+                    main_budget = main_budget.max(self.main.len());
                 } else {
                     // Evict from Small → Ghost
                     self.items.remove(&key);
                     self.insert_ghost(key);
-                    return;
+                    return true;
                 }
             } else {
-                if self.main.is_empty() {
-                    return;
-                }
-
+                main_budget -= 1;
                 let key = self.main.pop_front().unwrap();
-                let freq = self.items.get(&key).unwrap().freq;
+                let entry = self.items.get(&key).unwrap();
+                if !can_evict(&entry.value) {
+                    self.main.push_back(key);
+                    continue;
+                }
+                let freq = entry.freq;
 
                 if freq > 0 {
                     self.items.get_mut(&key).unwrap().freq -= 1;
@@ -149,7 +192,7 @@ where
                 } else {
                     // Evict from Main (no Ghost)
                     self.items.remove(&key);
-                    return;
+                    return true;
                 }
             }
         }
@@ -176,8 +219,60 @@ where
 }
 
 #[cfg(test)]
+mod soft_capacity_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_small_queue_does_not_block_main_eviction() {
+        let mut cache = S3Fifo::new(2);
+        cache.put("a", 1);
+        cache.put("b", 2);
+        cache.get(&"a");
+        cache.put("c", 3); // a is in main, c is in small.
+
+        cache.put_with("d", 4, |value| *value != 3);
+        assert!(cache.contains(&"c"));
+        assert!(cache.contains(&"d"));
+        assert!(!cache.contains(&"a"));
+    }
+
+    #[test]
+    fn pinned_main_queue_does_not_block_small_promotion_and_eviction() {
+        let mut cache = S3Fifo::new(10);
+        for key in 0..10 {
+            cache.put(key, key);
+            cache.get(&key);
+        }
+        cache.put(10, 10); // Nine main entries and one small entry remain.
+        cache.get(&10); // The only eligible page needs promotion first.
+
+        cache.put_with(11, 11, |value| *value == 10);
+        assert_eq!(cache.len(), 10);
+        assert!(cache.contains(&11));
+        assert!(!cache.contains(&10));
+    }
+
+    #[test]
+    fn saturated_main_counters_still_allow_eviction() {
+        let mut cache = S3Fifo::new(10);
+        for key in 0..10 {
+            cache.put(key, key);
+            cache.get(&key);
+        }
+        cache.put(10, 10);
+        for _ in 0..3 {
+            for key in 1..10 {
+                cache.get(&key);
+            }
+        }
+        cache.put_with(11, 11, |value| *value != 10);
+        assert_eq!(cache.len(), 10);
+        assert!(cache.contains(&10));
+        assert!(cache.contains(&11));
+    }
 
     #[test]
     fn test_basic_put_get() {

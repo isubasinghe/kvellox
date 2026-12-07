@@ -1,4 +1,4 @@
-use libc;
+use libc::{self, fallocate, fallocate64};
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::mem::MaybeUninit;
@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::io::engine::*;
 use crate::spsc::{ReaderQueue, SlabRingBuffer};
-use crate::storage::page::{Page, PageCacheManager};
-use crate::storage::pool::{PagePool, PAGE_SIZE};
+use crate::static_data::PAGE_SIZE;
+use crate::storage::page::{Page, PageCacheManager, PagePin};
+use crate::storage::pool::{PagePool};
 
 const RING_DEPTH: usize = 256;
 
@@ -39,13 +40,12 @@ pub struct SlabRequest {
     /// For writes: pointer to the source data. Null for reads.
     pub data: *const u8,
     /// Page index of concerned operation
-    pub page_idx: u32, 
+    pub page_idx: u32,
     /// padding
     _padding: [u8; 5],
 }
 
 impl SlabRequest {
-
     #[inline]
     pub fn is_read(&self) -> bool {
         self.data.is_null()
@@ -67,18 +67,15 @@ enum OpKind {
 /// page and issue a WriteFixed.
 struct DeferredWrite {
     data: *const u8,
-    data_len: u32,
-    slot_offset: u32,
-    write_token: u64,
+    data_len: u64,
 }
 
 /// Per-operation context stored in a fixed-size table indexed by slot.
 /// The slot index is used as io_uring user_data — O(1) lookup on CQE.
 struct OpContext {
     page_idx: u32,
-    generation: u32,
     caller_token: u64,
-    page: Page,
+    page_pin: Option<PagePin>,
     buf: *mut u8,
     kind: OpKind,
     deferred_write: Option<DeferredWrite>,
@@ -88,35 +85,37 @@ struct OpContext {
 /// as io_uring user_data. Zero allocations on the hot path.
 struct ContextTable {
     slots: [MaybeUninit<OpContext>; RING_DEPTH],
-    free: [u8; RING_DEPTH],
-    free_top: u8,
+    free: [u64; RING_DEPTH],
+    free_top: u64,
 }
 
 impl ContextTable {
     fn new() -> Self {
-        let mut free = [0u8; RING_DEPTH];
+        let mut free = [0u64; RING_DEPTH];
         for i in 0..RING_DEPTH {
-            free[i] = i as u8;
+            free[i] = i as u64;
         }
         ContextTable {
             slots: unsafe { MaybeUninit::uninit().assume_init() },
             free,
-            free_top: RING_DEPTH as u8,
+            free_top: RING_DEPTH as u64,
         }
     }
 
     /// Allocate a slot and store the context. Returns the slot index for
     /// use as io_uring user_data.
-    fn alloc(&mut self, ctx: OpContext) -> u8 {
-        debug_assert!(self.free_top > 0, "context table full");
+    fn alloc(&mut self, ctx: OpContext) -> Option<u64> {
+        if self.free_top == 0 {
+            return None;
+        }
         self.free_top -= 1;
         let idx = self.free[self.free_top as usize];
         self.slots[idx as usize].write(ctx);
-        idx
+        Some(idx)
     }
 
     /// Take the context out of a slot and return it to the free list.
-    fn take(&mut self, idx: u8) -> OpContext {
+    fn take(&mut self, idx: u64) -> OpContext {
         let ctx = unsafe { self.slots[idx as usize].assume_init_read() };
         self.free[self.free_top as usize] = idx;
         self.free_top += 1;
@@ -135,63 +134,21 @@ pub struct InFlightWrites {
 struct InFlightReads {
     /// Sorted page_idx keys for binary search dedup.
     keys: Vec<u32>,
-    
+
     /// Flat list of (page_idx, caller_token) for duplicate reads that arrived
     /// while the first read was still in-flight. Typically near-empty.
     waiters: Vec<(u32, u64)>,
 }
 
-impl InFlightReads {
-    fn new() -> Self {
-        InFlightReads {
-            keys: Vec::with_capacity(RING_DEPTH*2), // guarantee no realloc on shift right
-            waiters: Vec::with_capacity(RING_DEPTH*2),
-        }
-    }
-
-    fn contains(&self, page_idx: u32) -> bool {
-        self.keys.binary_search(&page_idx).is_ok()
-    }
-
-    fn insert(&mut self, page_idx: u32) {
-        if let Err(pos) = self.keys.binary_search(&page_idx) {
-            self.keys.insert(pos, page_idx);
-        }
-    }
-
-    fn remove(&mut self, page_idx: u32) {
-        if let Ok(pos) = self.keys.binary_search(&page_idx) {
-            self.keys.remove(pos);
-        }
-    }
-
-    fn add_waiter(&mut self, page_idx: u32, token: u64) {
-        self.waiters.push((page_idx, token));
-    }
-
-    fn drain_waiters(&mut self, page_idx: u32, mut f: impl FnMut(u64)) {
-        let mut i = 0;
-        while i < self.waiters.len() {
-            if self.waiters[i].0 == page_idx {
-                let (_, token) = self.waiters.swap_remove(i);
-                f(token);
-            } else {
-                i += 1;
-            }
-        }
-    }
-}
 
 pub struct Slab {
     engine: Engine,
-    slab_size: usize,
-    _file: File,        // keeps the fd alive for the duration of the registration
-    file_index: u32,    // index of the registered slab file
-    buf_index: u16,     // index of the registered page pool buffer
-    pool: Box<PagePool>,
+    _file: File,     // keeps the fd alive for the duration of the registration
+    file_index: u32, // index of the registered slab file
+    buf_index: u16,  // index of the registered page pool buffer
     cache: PageCacheManager,
     contexts: ContextTable,
-    inflight_reads: InFlightReads,
+    pool: Box<PagePool>, // order matters, PageCacheManager drops first before PagePool
 }
 
 impl Slab {
@@ -208,6 +165,9 @@ impl Slab {
         let file_name = path.join(format!("db-size-{}.dbpart", slab_size));
         let file = options.open(file_name)?;
         let raw_fd = file.as_raw_fd();
+        unsafe {
+            fallocate64(raw_fd, 0, 0, PAGE_SIZE * 2);
+        }
 
         let pool = Box::new(PagePool::new(pool_capacity)?);
 
@@ -217,104 +177,124 @@ impl Slab {
 
         Ok(Slab {
             engine,
-            slab_size: slab_size as usize,
             _file: file,
             file_index: 0,
             buf_index,
             pool,
             cache: PageCacheManager::new(pool_capacity),
             contexts: ContextTable::new(),
-            inflight_reads: InFlightReads::new(),
         })
     }
 
-    
     pub fn read_page(&mut self, req: *const SlabRequest) {
     }
 
-    pub fn page_for_read(&mut self, page_idx: u64) -> (bool, Page) {
-        if self.inflight_reads.contains(page_idx as u32) { 
-            // might not exist in cache
-            // operation ongoing
-        }
+    #[inline]
+    pub fn handle_workunit(&mut self, task: WorkUnit, token: u64) {
+        self.engine.push(task, token);
+    }
 
+    pub fn page_for_read(&mut self, page_idx: u64) -> ((Page, Option<(PagePin)>)) {
         let pg_maybe = self.cache.get_page(page_idx as i64);
-        
-        let mut must_read = false;
-        
-        let pg = match pg_maybe {
-            Some(pg) => pg,
-            None => {
-                must_read = true;
-                let pg = Page::new(self.pool.as_mut());
-                self.inflight_reads.insert(page_idx as u32);
-                pg
-            }
-        };
-        return (must_read, pg);
-        
 
+
+        match pg_maybe {
+            Some(pg) =>  (pg, None),
+            None => {
+                let pg = Page::new(self.pool.as_mut());
+                let page_pin = self.cache.insert_and_pin(page_idx as i64, pg.clone());
+                (pg, Some(page_pin))
+            }
+        }
     }
 
     #[inline]
-    pub fn read_page_inner(&mut self, idx: i64) -> Option<WorkUnit> {
-        let (must_read, pg) = self.page_for_read(idx as u64);
+    pub fn read_page_inner(&mut self, idx: i64) -> Option<(WorkUnit, PagePin)> {
+        let (pg, maybe_pin) = self.page_for_read(idx as u64);
+        let must_read = maybe_pin.is_some();
 
-        if must_read { 
-            let work = WorkUnit::ReadFile(ReadFile { file_index: 0, buf: pg.as_mut_ptr(), offset: 0, buf_index: 0 });
-            return Some(work);
+        if must_read {
+            let work = WorkUnit::ReadFile(ReadFile {
+                file_index: 0,
+                buf: pg.as_mut_ptr(),
+                offset: 0,
+                buf_index: 0,
+            });
+            return Some((work, maybe_pin.unwrap()))
         }
         None
     }
 
+    pub fn write_page_inner(&mut self) {
+    }
+
     pub fn write_page(&mut self, req: *const SlabRequest) {
         let mut maybe_work = None;
-        unsafe { 
+        unsafe {
             maybe_work = self.read_page_inner((*req).page_idx as i64);
         }
         match maybe_work {
-            Some(work) => {
-            },
+            Some(work) => {}
             None => {
                 // chain onto existing read-work
             }
         }
     }
 
-    pub fn handle_completions(&mut self) {
-    }
+    pub fn handle_completions(&mut self) {}
 
-    /// Main event loop. Reads requests from the SPSC queue, accumulates SQEs,
-    /// and flushes to the kernel when the ring is full or every 100ms.
-    /// Returns when shutdown is set.
-    pub fn run(
-        &mut self,
-        queue: &mut SlabRingBuffer<ReaderQueue>,
-        shutdown: &AtomicBool,
-    ) {
-        const SUBMIT_INTERVAL: Duration = Duration::from_millis(100);
+    pub fn run_once(&mut self, queue: &mut SlabRingBuffer<ReaderQueue>, shutdown: &AtomicBool) {
+        // Drain the SPSC into the SQ ring until empty or ring is full.
+        while !self.engine.full() {
+            let got = queue.try_read_item(|ptr| {
+                let req = unsafe { &*(ptr as *const SlabRequest) };
+                if req.is_read() {
+                    self.read_page(req);
+                } else {
+                    self.write_page(req);
+                }
 
-        let mut last_submit = Instant::now();
-        let mut pending: usize = 0;
-
-        loop {
-            if shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            // Drain the SPSC into the SQ ring until empty or ring is full.
-            while !self.engine.full() {
-                let got = queue.try_read_item(|ptr| {
-                    let req = unsafe { &*(ptr as *const SlabRequest) };
-                    if req.is_read() {
-                        self.read_page(req);
-                    }else {
-                        self.write_page(req);
-                    }
-                    
-                    true
-                });
-            }
+                true
+            });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::{null, null_mut};
+
+    use super::*;
+    
+    #[test]
+    fn write() {
+        let mut s =
+            Slab::new(Path::new("/tmp/"), 0, 256, 256).expect("was unable to create slab");
+        let data = [42u8; 128];
+
+        let d = DeferredWrite{data: data.as_ptr(), data_len: data.len() as u64};
+        let maybe_work = s.read_page_inner(0);
+        let mut ctx_id = None;
+
+        let f = |user_data, result, flags| { 
+               println!("user_data={} result={}, flags={}", user_data, result, flags);
+               ctx_id = Some(user_data);
+        };
+        assert!(maybe_work.is_some());
+        let (work_unit, page_pin) = maybe_work.unwrap();
+        
+        let ctx = OpContext { page_idx: 0, caller_token: 0, page_pin: Some(page_pin), buf: null_mut(), kind: OpKind::Write, deferred_write: Some(d) };
+        let maybe_id = s.contexts.alloc(ctx);
+        let id = maybe_id.expect("expected something here");
+
+        s.handle_workunit(work_unit, id as u64);
+        let out = s.engine.submit().expect("no error happened");
+        assert_eq!(out, 1);
+        s.engine.drain_cqes(f);
+        assert!(ctx_id.is_some());
+
+        let ctx_id = ctx_id.unwrap();
+        let ctx = s.contexts.take(ctx_id);
+
     }
 }
