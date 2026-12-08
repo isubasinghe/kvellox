@@ -42,11 +42,10 @@ impl WorkUnit {
                 .user_data(token)
             },
             WorkUnit::ReadFile(r) => {
-                opcode::ReadFixed::new(
+                opcode::Read::new(
                     types::Fixed(r.file_index),
                     r.buf,
                     PAGE_SIZE as u32,
-                    r.buf_index,
                 )
                 .offset(r.offset)
                 .build()
@@ -64,11 +63,10 @@ impl WorkUnit {
                 .user_data(token)
             },
             WorkUnit::WriteFile(w) => {
-                opcode::WriteFixed::new(
+                opcode::Write::new(
                     types::Fixed(w.file_index),
                     w.buf,
                     PAGE_SIZE as u32,
-                    w.buf_index,
                 )
                 .offset(w.offset)
                 .build()
