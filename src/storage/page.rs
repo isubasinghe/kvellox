@@ -43,7 +43,6 @@ pub struct PageDescriptor {
     pub buffer: NonNull<u8>,
     backing: PageBacking,
     pub is_dirty: Cell<bool>,
-    generation: Cell<u64>,
 }
 
 impl PageDescriptor {
@@ -55,7 +54,6 @@ impl PageDescriptor {
                 buffer: NonNull::new(ptr).expect("pool returned null"),
                 backing: PageBacking::Pool { slot, pool },
                 is_dirty: Cell::new(false),
-                generation: Cell::new(0),
             };
         }
         let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
@@ -64,7 +62,6 @@ impl PageDescriptor {
             buffer: NonNull::new(ptr).expect("heap alloc failed"),
             backing: PageBacking::Heap,
             is_dirty: Cell::new(false),
-            generation: Cell::new(0),
         }
     }
 }
@@ -94,6 +91,13 @@ impl Page {
         Page(Rc::new(PageDescriptor::new(pool)))
     }
 
+    pub fn heap_backing(&self) -> bool {
+        match self.0.backing {
+            PageBacking::Heap => true,
+            _ => false
+        }
+    }
+
     pub fn as_ptr(&self) -> *const u8 {
         self.0.buffer.as_ptr()
     }
@@ -111,7 +115,6 @@ impl Page {
             );
         }
         self.0.is_dirty.set(true);
-        self.0.generation.set(self.0.generation.get().wrapping_add(1));
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -127,9 +130,6 @@ impl Page {
         Rc::strong_count(&self.0)
     }
 
-    pub fn generation(&self) -> u64 {
-        self.0.generation.get()
-    }
 }
 
 /// Pack a page index and generation into a single u64 for use as io_uring
@@ -224,7 +224,6 @@ mod tests {
             buffer,
             backing: PageBacking::Heap,
             is_dirty: Cell::new(false),
-            generation: Cell::new(0),
         }))
     }
 

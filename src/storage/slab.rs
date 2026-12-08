@@ -12,7 +12,7 @@ use crate::io::engine::*;
 use crate::spsc::{ReaderQueue, SlabRingBuffer};
 use crate::static_data::PAGE_SIZE;
 use crate::storage::page::{Page, PageCacheManager, PagePin};
-use crate::storage::pool::{PagePool};
+use crate::storage::pool::PagePool;
 
 const RING_DEPTH: usize = 256;
 
@@ -57,6 +57,7 @@ const _: () = assert!(
     "SlabRequest must be 32 bytes"
 );
 
+#[derive(Debug, Eq, PartialEq)]
 enum OpKind {
     Read,
     Write,
@@ -140,7 +141,6 @@ struct InFlightReads {
     waiters: Vec<(u32, u64)>,
 }
 
-
 pub struct Slab {
     engine: Engine,
     _file: File,     // keeps the fd alive for the duration of the registration
@@ -149,6 +149,21 @@ pub struct Slab {
     cache: PageCacheManager,
     contexts: ContextTable,
     pool: Box<PagePool>, // order matters, PageCacheManager drops first before PagePool
+}
+struct ReadWorkInfo {
+    page: Option<Page>,
+    pin: Option<PagePin>,
+    inflight: bool,
+}
+
+#[inline]
+pub fn offset_from_pgidx(page_idx: u64) -> u64 {
+    page_idx * PAGE_SIZE
+}
+
+#[inline]
+pub fn page_idx_from_offset(offset: u64) -> u64 {
+    offset / PAGE_SIZE
 }
 
 impl Slab {
@@ -166,7 +181,7 @@ impl Slab {
         let file = options.open(file_name)?;
         let raw_fd = file.as_raw_fd();
         unsafe {
-            fallocate64(raw_fd, 0, 0, PAGE_SIZE * 2);
+            fallocate64(raw_fd, 0, 0, (PAGE_SIZE * 2) as i64);
         }
 
         let pool = Box::new(PagePool::new(pool_capacity)?);
@@ -186,52 +201,86 @@ impl Slab {
         })
     }
 
-    pub fn read_page(&mut self, req: *const SlabRequest) {
+    fn inflight(&self, pg_idx: u64) -> bool {
+        return false;
     }
+
+    fn mark_inflight(&self, pg_idx: u64) -> bool {
+        false
+    }
+
+    pub fn read_page(&mut self, req: *const SlabRequest) {}
 
     #[inline]
     pub fn handle_workunit(&mut self, task: WorkUnit, token: u64) {
         self.engine.push(task, token);
     }
 
-    pub fn page_for_read(&mut self, page_idx: u64) -> ((Page, Option<(PagePin)>)) {
+    pub fn page_for_read(&mut self, page_idx: u64) -> ReadWorkInfo {
         let pg_maybe = self.cache.get_page(page_idx as i64);
-
-
         match pg_maybe {
-            Some(pg) =>  (pg, None),
+            Some(pg) => ReadWorkInfo {
+                page: Some(pg),
+                pin: None,
+                inflight: false,
+            },
             None => {
+                if self.inflight(page_idx) {
+                    return ReadWorkInfo {
+                        page: None,
+                        pin: None,
+                        inflight: true,
+                    };
+                }
                 let pg = Page::new(self.pool.as_mut());
                 let page_pin = self.cache.insert_and_pin(page_idx as i64, pg.clone());
-                (pg, Some(page_pin))
+                ReadWorkInfo {
+                    page: Some(pg),
+                    pin: Some(page_pin),
+                    inflight: false,
+                }
             }
         }
     }
 
     #[inline]
-    pub fn read_page_inner(&mut self, idx: i64) -> Option<(WorkUnit, PagePin)> {
-        let (pg, maybe_pin) = self.page_for_read(idx as u64);
-        let must_read = maybe_pin.is_some();
+    pub fn read_page_inner(&mut self, idx: u64) -> Option<(WorkUnit, PagePin)> {
+        let info = self.page_for_read(idx);
+        if info.inflight {
+            return None;
+        }
+        let must_read = info.pin.is_some();
 
         if must_read {
+            self.mark_inflight(idx);
+            let pg = info.page.unwrap();
             let work = WorkUnit::ReadFile(ReadFile {
-                file_index: 0,
-                buf: pg.as_mut_ptr(),
-                offset: 0,
                 buf_index: 0,
+                buf: pg.as_mut_ptr(),
+                offset: offset_from_pgidx(idx),
+                file_index: 0,
+                heap: pg.heap_backing(),
             });
-            return Some((work, maybe_pin.unwrap()))
+            return Some((work, info.pin.unwrap()));
         }
         None
     }
 
-    pub fn write_page_inner(&mut self) {
+    #[inline]
+    pub fn write_page_inner(&mut self, page: Page, page_idx: u64) -> Option<(WorkUnit, PagePin)> {
+        let work = WorkUnit::WriteFile(WriteFile {
+            file_index: 0,
+            buf: page.as_ptr(),
+            offset: offset_from_pgidx(page_idx),
+            buf_index: 0,
+        });
+        todo!()
     }
 
-    pub fn write_page(&mut self, req: *const SlabRequest) {
+    pub fn write_page(&mut self, page: Page, page_idx: u64) {
         let mut maybe_work = None;
         unsafe {
-            maybe_work = self.read_page_inner((*req).page_idx as i64);
+            maybe_work = self.read_page_inner(page_idx);
         }
         match maybe_work {
             Some(work) => {}
@@ -240,50 +289,41 @@ impl Slab {
             }
         }
     }
-
-    pub fn handle_completions(&mut self) {}
-
-    pub fn run_once(&mut self, queue: &mut SlabRingBuffer<ReaderQueue>, shutdown: &AtomicBool) {
-        // Drain the SPSC into the SQ ring until empty or ring is full.
-        while !self.engine.full() {
-            let got = queue.try_read_item(|ptr| {
-                let req = unsafe { &*(ptr as *const SlabRequest) };
-                if req.is_read() {
-                    self.read_page(req);
-                } else {
-                    self.write_page(req);
-                }
-
-                true
-            });
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
 
     use super::*;
-    
+
     #[test]
     fn write() {
-        let mut s =
-            Slab::new(Path::new("/tmp/"), 0, 256, 256).expect("was unable to create slab");
+        let mut s = Slab::new(Path::new("/tmp/"), 0, 256, 256).expect("was unable to create slab");
         let data = [42u8; 128];
 
-        let d = DeferredWrite{data: data.as_ptr(), data_len: data.len() as u64};
+        let d = DeferredWrite {
+            data: data.as_ptr(),
+            data_len: data.len() as u64,
+        };
         let maybe_work = s.read_page_inner(0);
         let mut ctx_id = None;
 
-        let f = |user_data, result, flags| { 
-               println!("user_data={} result={}, flags={}", user_data, result, flags);
-               ctx_id = Some(user_data);
+        let f = |user_data, result, flags| {
+            println!("user_data={} result={}, flags={}", user_data, result, flags);
+            ctx_id = Some(user_data);
         };
         assert!(maybe_work.is_some());
         let (work_unit, page_pin) = maybe_work.unwrap();
-        
-        let ctx = OpContext { page_idx: 0, caller_token: 0, page_pin: Some(page_pin), buf: null_mut(), kind: OpKind::Write, deferred_write: Some(d) };
+
+        let ctx = OpContext {
+            page_idx: 0,
+            caller_token: 0,
+            page_pin: Some(page_pin),
+            buf: null_mut(),
+            kind: OpKind::Write,
+            deferred_write: Some(d),
+        };
         let maybe_id = s.contexts.alloc(ctx);
         let id = maybe_id.expect("expected something here");
 
@@ -295,6 +335,7 @@ mod tests {
 
         let ctx_id = ctx_id.unwrap();
         let ctx = s.contexts.take(ctx_id);
-
+        assert_eq!(ctx.kind, OpKind::Write);
+        assert!(ctx.deferred_write.is_some());
     }
 }
