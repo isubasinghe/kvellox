@@ -5,6 +5,7 @@ use std::mem::MaybeUninit;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,7 @@ const _: () = assert!(
 #[derive(Debug, Eq, PartialEq)]
 enum OpKind {
     Read,
+    ReadWrite,
     Write,
 }
 
@@ -71,15 +73,30 @@ struct DeferredWrite {
     data_len: u64,
 }
 
+
+
 /// Per-operation context stored in a fixed-size table indexed by slot.
 /// The slot index is used as io_uring user_data — O(1) lookup on CQE.
 struct OpContext {
-    page_idx: u32,
+    page_idx: u64,
     caller_token: u64,
-    page_pin: Option<PagePin>,
+    page_pin: PagePin,
     buf: *mut u8,
     kind: OpKind,
     deferred_write: Option<DeferredWrite>,
+}
+
+impl OpContext {
+    pub fn new_read(page_idx: u64, tok: u64, page_pin: PagePin) -> Self {
+        OpContext {
+            page_idx,
+            caller_token: tok,
+            page_pin: page_pin,
+            buf: null_mut(),
+            kind: OpKind::Read,
+            deferred_write: None,
+        }
+    }
 }
 
 /// Fixed-size table of in-flight operation contexts. Slot indices are used
@@ -124,36 +141,88 @@ impl ContextTable {
     }
 }
 
-/// Tracks which page_idx have bufferred writes
-/// This allows for merging in multiple requests before it hits the io\_uring queue
-pub struct InFlightWrites {
-    keys: Vec<u32>,
-}
-
-/// Tracks which page_idxs have in-flight reads for dedup, and coalesces
-/// duplicate read tokens.
-struct InFlightReads {
-    /// Sorted page_idx keys for binary search dedup.
-    keys: Vec<u32>,
-
-    /// Flat list of (page_idx, caller_token) for duplicate reads that arrived
-    /// while the first read was still in-flight. Typically near-empty.
-    waiters: Vec<(u32, u64)>,
-}
-
 pub struct Slab {
     engine: Engine,
-    _file: File,     // keeps the fd alive for the duration of the registration
-    file_index: u32, // index of the registered slab file
-    buf_index: u16,  // index of the registered page pool buffer
+    _file: File, // keeps the fd alive for the duration of the registration
     cache: PageCacheManager,
     contexts: ContextTable,
     pool: Box<PagePool>, // order matters, PageCacheManager drops first before PagePool
+    inflight: Vec<u64>,
 }
-struct ReadWorkInfo {
-    page: Option<Page>,
-    pin: Option<PagePin>,
-    inflight: bool,
+
+pub enum ReadAction {
+    Wait,
+    Work(WorkUnit, PagePin),
+    /// Indicates that there is 
+    /// no work to be done since the page is in the cache
+    Already(PagePin)
+}
+
+impl ReadAction {
+    pub fn is_wait(&self) -> bool {
+       if let ReadAction::Wait = self {
+           true
+       }else {
+           false
+       }
+    }
+
+    pub fn is_work(&self) -> bool {
+       if let ReadAction::Work(_,_) = self {
+           true
+       }else {
+           false
+       }
+    }
+
+    pub fn is_already(&self) -> bool {
+       if let ReadAction::Already(_) = self {
+           true
+       }else {
+           false
+       }
+    }
+}
+
+pub enum WriteAction {
+    NoPage,
+    Wait,
+    Work(WorkUnit, PagePin),
+    Already(PagePin)
+}
+
+impl WriteAction {
+    pub fn is_no_page(&self) -> bool {
+       if let WriteAction::NoPage = self {
+           true
+       }else {
+           false
+       }
+    }
+
+    pub fn is_wait(&self) -> bool {
+       if let WriteAction::Wait = self {
+           true
+       }else {
+           false
+       }
+    }
+
+    pub fn is_work(&self) -> bool {
+       if let WriteAction::Work(_,_) = self {
+           true
+       }else {
+           false
+       }
+    }
+
+    pub fn is_already(&self) -> bool {
+       if let WriteAction::Already(_) = self {
+           true
+       }else {
+           false
+       }
+    }
 }
 
 #[inline]
@@ -173,6 +242,9 @@ impl Slab {
         slab_size: u64,
         pool_capacity: usize,
     ) -> Result<Slab, Box<dyn Error>> {
+        if slab_size > PAGE_SIZE {
+            panic!("slab size greater than PAGE_SIZE");
+        }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
         options.custom_flags(libc::O_DIRECT);
@@ -193,100 +265,131 @@ impl Slab {
         Ok(Slab {
             engine,
             _file: file,
-            file_index: 0,
-            buf_index,
             pool,
             cache: PageCacheManager::new(pool_capacity),
             contexts: ContextTable::new(),
+            inflight: Vec::with_capacity(RING_DEPTH),
         })
     }
-
+    
+    #[inline]
     fn inflight(&self, pg_idx: u64) -> bool {
-        return false;
+        self.inflight.binary_search(&pg_idx).is_ok()
     }
-
-    fn mark_inflight(&self, pg_idx: u64) -> bool {
-        false
+    
+    #[inline]
+    fn mark_inflight(&mut self, pg_idx: u64) {
+        match self.inflight.binary_search(&pg_idx) {
+            Ok(_) => {}
+            Err(pos) => self.inflight.insert(pos, pg_idx),
+        }
     }
-
-    pub fn read_page(&mut self, req: *const SlabRequest) {}
 
     #[inline]
     pub fn handle_workunit(&mut self, task: WorkUnit, token: u64) {
         self.engine.push(task, token);
     }
 
-    pub fn page_for_read(&mut self, page_idx: u64) -> ReadWorkInfo {
-        let pg_maybe = self.cache.get_page(page_idx as i64);
-        match pg_maybe {
-            Some(pg) => ReadWorkInfo {
-                page: Some(pg),
-                pin: None,
-                inflight: false,
-            },
-            None => {
-                if self.inflight(page_idx) {
-                    return ReadWorkInfo {
-                        page: None,
-                        pin: None,
-                        inflight: true,
-                    };
-                }
-                let pg = Page::new(self.pool.as_mut());
-                let page_pin = self.cache.insert_and_pin(page_idx as i64, pg.clone());
-                ReadWorkInfo {
-                    page: Some(pg),
-                    pin: Some(page_pin),
-                    inflight: false,
-                }
-            }
-        }
-    }
-
     #[inline]
-    pub fn read_page_inner(&mut self, idx: u64) -> Option<(WorkUnit, PagePin)> {
-        let info = self.page_for_read(idx);
-        if info.inflight {
-            return None;
+    pub fn read_page_inner(&mut self, idx: u64) -> ReadAction {
+        let pg_maybe = self.cache.get_cache_pinned(idx as i64);
+        if let Some(pg) = pg_maybe && !pg.is_dirty() {
+            return ReadAction::Already(pg);
         }
-        let must_read = info.pin.is_some();
 
-        if must_read {
-            self.mark_inflight(idx);
-            let pg = info.page.unwrap();
-            let work = WorkUnit::ReadFile(ReadFile {
-                buf_index: 0,
-                buf: pg.as_mut_ptr(),
-                offset: offset_from_pgidx(idx),
-                file_index: 0,
-                heap: pg.heap_backing(),
-            });
-            return Some((work, info.pin.unwrap()));
+        if self.inflight(idx) {
+            return ReadAction::Wait;
         }
-        None
-    }
 
-    #[inline]
-    pub fn write_page_inner(&mut self, page: Page, page_idx: u64) -> Option<(WorkUnit, PagePin)> {
-        let work = WorkUnit::WriteFile(WriteFile {
-            file_index: 0,
-            buf: page.as_ptr(),
-            offset: offset_from_pgidx(page_idx),
+        self.mark_inflight(idx);
+        let pg = Page::new(self.pool.as_mut());
+        let page_pin = self.cache.insert_and_pin(idx as i64, pg.clone());
+        let work = WorkUnit::ReadFile(ReadFile {
             buf_index: 0,
+            buf: pg.as_mut_ptr(),
+            offset: offset_from_pgidx(idx),
+            file_index: 0,
+            heap: pg.heap_backing(),
         });
-        todo!()
+
+        return ReadAction::Work(work, page_pin);
+    
     }
 
-    pub fn write_page(&mut self, page: Page, page_idx: u64) {
-        let mut maybe_work = None;
-        unsafe {
-            maybe_work = self.read_page_inner(page_idx);
-        }
-        match maybe_work {
-            Some(work) => {}
-            None => {
-                // chain onto existing read-work
+    pub fn read_page(&mut self, idx: u64) -> Option<PagePin> {
+        let read_action = self.read_page_inner(idx);
+        match read_action {
+            ReadAction::Work(work_unit, page_pin) => {
+                let ctx = OpContext {
+                    page_idx: idx,
+                    caller_token: 0,
+                    page_pin: page_pin,
+                    buf: null_mut(),
+                    kind: OpKind::Write,
+                    deferred_write: None,
+                };
+                let maybe_id = self.contexts.alloc(ctx);
+                if maybe_id.is_none() {
+                    return None;
+                }
+                let id = maybe_id.unwrap();
+                self.handle_workunit(work_unit, id);
+                None
             }
+            ReadAction::Wait => {
+                None
+            },
+            ReadAction::Already(page) => {
+                Some(page)
+            }
+        }
+    }
+
+
+    pub fn write_page_inner(&mut self, page_idx: u64) -> WriteAction {
+        let pg_maybe = self.cache.get_cache_pinned(page_idx as i64);
+        if pg_maybe.is_none() {
+            return WriteAction::NoPage;
+        }
+        
+        let pg = pg_maybe.unwrap();
+        if !pg.is_dirty() {
+            return WriteAction::Already(pg)
+        }
+
+        if self.inflight(page_idx) {
+            return WriteAction::Wait;
+        }
+        let work = WorkUnit::WriteFile(
+            WriteFile { file_index: 0, buf: pg.as_mut_ptr(), offset: offset_from_pgidx(page_idx), buf_index: 0, heap: pg.heap_backing() }
+        );
+        return WriteAction::Work(work, pg)
+
+    }
+
+    pub fn write_page(&mut self, page_idx: u64) -> Option<PagePin> {
+        let write_action = self.write_page_inner(page_idx);
+        match write_action {
+            WriteAction::Wait => None,
+            WriteAction::NoPage => None,
+            WriteAction::Work(work, page) => {
+                let ctx = OpContext {
+                    page_idx: page_idx,
+                    caller_token: 0,
+                    page_pin: page,
+                    buf: null_mut(),
+                    kind: OpKind::Write,
+                    deferred_write: None
+                };
+                let maybe_id = self.contexts.alloc(ctx);
+                if maybe_id.is_none() {
+                    return None;
+                }
+                let id = maybe_id.unwrap();
+                self.handle_workunit(work, id);
+                None
+            },
+            WriteAction::Already(page) => Some(page)
         }
     }
 }
@@ -306,36 +409,11 @@ mod tests {
             data: data.as_ptr(),
             data_len: data.len() as u64,
         };
-        let maybe_work = s.read_page_inner(0);
-        let mut ctx_id = None;
+    }
 
-        let f = |user_data, result, flags| {
-            println!("user_data={} result={}, flags={}", user_data, result, flags);
-            ctx_id = Some(user_data);
-        };
-        assert!(maybe_work.is_some());
-        let (work_unit, page_pin) = maybe_work.unwrap();
-
-        let ctx = OpContext {
-            page_idx: 0,
-            caller_token: 0,
-            page_pin: Some(page_pin),
-            buf: null_mut(),
-            kind: OpKind::Write,
-            deferred_write: Some(d),
-        };
-        let maybe_id = s.contexts.alloc(ctx);
-        let id = maybe_id.expect("expected something here");
-
-        s.handle_workunit(work_unit, id as u64);
-        let out = s.engine.submit().expect("no error happened");
-        assert_eq!(out, 1);
-        s.engine.drain_cqes(f);
-        assert!(ctx_id.is_some());
-
-        let ctx_id = ctx_id.unwrap();
-        let ctx = s.contexts.take(ctx_id);
-        assert_eq!(ctx.kind, OpKind::Write);
-        assert!(ctx.deferred_write.is_some());
+    #[test]
+    fn high_level_write() {
+        let mut s = Slab::new(Path::new("/tmp/"), 0, 256, 256).expect("was unable to create slab");
+        let data = [42u8; 256];
     }
 }

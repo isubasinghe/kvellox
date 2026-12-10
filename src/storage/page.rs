@@ -132,20 +132,6 @@ impl Page {
 
 }
 
-/// Pack a page index and generation into a single u64 for use as io_uring
-/// user_data. page_idx occupies the upper 32 bits, generation (truncated to
-/// u32) the lower 32 bits. Wrapping of the generation counter is fine — it
-/// only needs to detect staleness within the lifetime of a single in-flight
-/// operation, not across restarts.
-pub fn encode_token(page_idx: u32, generation: u64) -> u64 {
-    ((page_idx as u64) << 32) | (generation as u32 as u64)
-}
-
-pub fn decode_token(token: u64) -> (u32, u32) {
-    let page_idx = (token >> 32) as u32;
-    let generation = (token & 0xFFFF_FFFF) as u32;
-    (page_idx, generation)
-}
 
 impl PageCacheManager {
     pub fn new(num_pages: usize) -> PageCacheManager {
@@ -158,6 +144,14 @@ impl PageCacheManager {
         let page = self.pages.get(&page_number).map(|entry| entry.page.clone());
         self.trim();
         page
+    }
+
+    /// Get a cached page and pin it against eviction and replacement.
+    /// The entry stays pinned until the last `PagePin` guard is dropped.
+    /// Returns `None` if the page is not cached. This does not keep the cache
+    /// or the backing pool alive.
+    pub fn get_cache_pinned(&mut self, page_number: i64) -> Option<PagePin> {
+        self.pin_page(page_number)
     }
 
     /// Pin an existing page against eviction and replacement.
