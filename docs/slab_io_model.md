@@ -1,5 +1,51 @@
 # Slab worker and kernel state machine
 
+## Current Rust page API
+
+The cache owns one `Page` handle per resident page. Any additional handle
+keeps that entry resident. Eviction requires both a clean page and a single
+remaining handle. Handles must be dropped before the backing pool is destroyed.
+
+On a miss, the read action owns the buffer until the operation context takes
+it. Only a successful full-page completion inserts it into the cache. Dropping
+an unsubmitted read leaves the cache unchanged. A successful full-page write
+marks the resident page clean. Short or failed transfers drop the success
+callback and leave failed writes dirty.
+
+## Earlier Rust API modeled in Lean
+
+[`RustSlab.lean`](../model/KvellModel/RustSlab.lean) models earlier calls to
+`Slab::read_page`, `Slab::write_page`, and `handle_completions` in
+[`slab.rs`](../src/storage/slab.rs). Follow `readPage` or `writePage` for one
+call. The returned pair gives the new worker state and the outcome.
+
+| Outcome | Rust return | What happens to this call's callback |
+| --- | --- | --- |
+| `ready p` | `Some(pin)` | Caller receives the pin directly |
+| `pending` | `None` | Context holds the callback until completion |
+| `busy` | `None` | Callback is dropped on overlap or context exhaustion |
+| `noPage` | `None` | Callback is dropped on a flush cache miss |
+
+A page version denotes the contents of a whole page. The model tracks cache
+residency, the dirty flag, whether a read filled the buffer, context capacity,
+and which callback owns each outstanding operation. Traces assume resident
+entries stay in cache. Submission, kernel execution, and CQE delivery are
+collapsed into one outstanding interval. Completion supplies the transfer
+result and disk version. Callback execution is observed at entry.
+
+Run `lake build KvellModel.RustSlabChecks` from `model/` to check the
+[example executions](../model/KvellModel/RustSlabChecks.lean). The full-table
+example starts with one context occupied and reads an absent second page.
+In this model, Rust inserts a clean buffer before allocation fails. A retry can
+return that buffer as a cache hit even after the first context is freed.
+The checks also cover overlapping calls, flush completion, dirty reads, and
+short or failed reads. The retry trace compares the observed calls with
+`readPostcondition`, the proposed retry contract. Both the rejected call
+(which changed the cache) and the subsequent hit (which returned unread data)
+violate that contract.
+
+## Intended worker protocol
+
 The entry point is [`model/KvellModel/SlabIO.lean`](../model/KvellModel/SlabIO.lean),
 a small Veil wrapper around separate executable state machines. It describes
 the intended single-worker protocol in `src/storage/slab.rs`, including
@@ -231,10 +277,8 @@ cache/slot reuse can form cycles. Checks do not enumerate every initial image.
 - Rust currently stores one `DeferredWrite` per read context. The specification
   permits multiple waiting writes and orders them; that requires corresponding
   pending-write bookkeeping in the implementation.
-- `S3Fifo` currently evicts generic values without checking dirty state or pins.
-  The model's eligible-eviction guards are required cache/worker integration
-  behavior. `Rc<PageDescriptor>` preserves allocation lifetime but alone does
-  not preserve dirty data or prevent two buffers for one page.
+- The model reserves a cache entry during a read. Rust tracks the page index
+  in `InflightPages` and keeps the buffer outside the cache until completion.
 - Only registered pool buffers are modeled. `PageDescriptor::new` currently
   falls back to heap memory; such memory cannot simply be used with the pool's
   `ReadFixed`/`WriteFixed` registration. A fallback strategy needs a separate
