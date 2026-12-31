@@ -1,5 +1,6 @@
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::hash::Hash;
 
 /// S3-FIFO Cache implementation.
@@ -7,12 +8,12 @@ use std::hash::Hash;
 /// (https://dl.acm.org/doi/10.1145/3600006.3613147)
 pub struct S3Fifo<K, V> {
     capacity: usize,
-    items: HashMap<K, Entry<V>>,
+    items: FxHashMap<K, Entry<V>>,
     small: VecDeque<K>,
     main: VecDeque<K>,
     /// Ghost contains keys evicted from Small that were "one-hit wonders" (never accessed after insert)
     /// but need to be tracked for "early exit" detection.
-    ghost_set: HashSet<K>,
+    ghost_set: FxHashSet<K>,
     ghost_queue: VecDeque<K>,
 }
 
@@ -20,6 +21,14 @@ struct Entry<V> {
     value: V,
     /// Frequency counter (0-3)
     freq: u8,
+}
+
+impl<V> Entry<V> {
+    fn record_hit(&mut self) {
+        if self.freq < 3 {
+            self.freq += 1;
+        }
+    }
 }
 
 impl<K, V> S3Fifo<K, V>
@@ -30,10 +39,10 @@ where
         assert!(capacity > 0, "Capacity must be greater than 0");
         Self {
             capacity,
-            items: HashMap::with_capacity(capacity),
+            items: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
             small: VecDeque::new(),
             main: VecDeque::new(),
-            ghost_set: HashSet::new(),
+            ghost_set: FxHashSet::default(),
             ghost_queue: VecDeque::new(),
         }
     }
@@ -46,7 +55,7 @@ where
         Q: Hash + Eq + ?Sized,
     {
         if let Some(entry) = self.items.get_mut(key) {
-            entry.freq = (entry.freq + 1).min(3);
+            entry.record_hit();
             return Some(&entry.value);
         }
         None
@@ -60,7 +69,7 @@ where
         Q: Hash + Eq + ?Sized,
     {
         if let Some(entry) = self.items.get_mut(key) {
-            entry.freq = (entry.freq + 1).min(3);
+            entry.record_hit();
             return Some(&mut entry.value);
         }
         None
@@ -82,7 +91,7 @@ where
     ) {
         if let Some(entry) = self.items.get_mut(&key) {
             entry.value = value;
-            entry.freq = (entry.freq + 1).min(3);
+            entry.record_hit();
             self.trim_with(can_evict);
             return;
         }

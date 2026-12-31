@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io;
 use std::ptr::null_mut;
 
@@ -15,7 +16,7 @@ pub const PAGE_SIZE: usize = 4096;
 pub struct PagePool {
     base: *mut u8,
     capacity: usize,
-    free_slots: Vec<u16>,
+    free_slots: Cell<Vec<u16>>,
 }
 
 impl PagePool {
@@ -34,7 +35,7 @@ impl PagePool {
         };
 
         let ptr = if ptr == MAP_FAILED {
-            unsafe {
+            let ptr = unsafe {
                 mmap(
                     null_mut(),
                     total_size,
@@ -43,14 +44,18 @@ impl PagePool {
                     -1,
                     0,
                 )
+            };
+            if ptr == MAP_FAILED {
+                return Err(io::Error::last_os_error());
             }
+
+            // Request transparent huge pages before mlock faults in the mapping.
+            // The pool still works with ordinary pages if the kernel declines.
+            let _ = unsafe { libc::madvise(ptr, total_size, libc::MADV_HUGEPAGE) };
+            ptr
         } else {
             ptr
         };
-
-        if ptr == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
 
         // Lock pages in RAM and fault them in on the calling thread's NUMA node.
         // Must be called after the worker thread is pinned to its core so that
@@ -67,21 +72,26 @@ impl PagePool {
         Ok(PagePool {
             base: ptr as *mut u8,
             capacity,
-            free_slots,
+            free_slots: Cell::new(free_slots),
         })
     }
 
     /// Allocate a slot. Returns the slot index and a pointer to its
     /// PAGE_SIZE-aligned buffer, or None if the pool is exhausted.
-    pub fn alloc(&mut self) -> Option<(u16, *mut u8)> {
-        let slot = self.free_slots.pop()?;
+    pub fn alloc(&self) -> Option<(u16, *mut u8)> {
+        let mut free = self.free_slots.take();
+        let slot = free.pop();
+        self.free_slots.set(free);
+        let slot = slot?;
         let ptr = unsafe { self.base.add(slot as usize * PAGE_SIZE) };
         Some((slot, ptr))
     }
 
     /// Return a slot to the pool.
-    pub fn free(&mut self, slot: u16) {
-        self.free_slots.push(slot);
+    pub(super) fn free(&self, slot: u16) {
+        let mut free = self.free_slots.take();
+        free.push(slot);
+        self.free_slots.set(free);
     }
 
     pub fn base_ptr(&self) -> *mut u8 {

@@ -8,46 +8,59 @@ use crate::storage::pool::{PAGE_SIZE, PagePool};
 
 /// Soft capacity limit. Dirty pages and pages with outstanding handles
 /// stay resident until a later lookup, insertion or trim can reclaim them.
-pub struct PageCacheManager {
-    pages: S3Fifo<i64, Page>,
+pub struct PageCacheManager<const N: usize> {
+    pages: S3Fifo<i64, Page<N>>,
 }
 
 enum PageBacking {
-    Pool { slot: u16, pool: *mut PagePool },
+    Pool { slot: u16, pool: Rc<PagePool> },
     Heap,
 }
 
-pub struct PageDescriptor {
+pub struct PageDescriptor<const N: usize> {
     pub buffer: NonNull<u8>,
     backing: PageBacking,
     pub is_dirty: Cell<bool>,
+    readers: [Cell<u8>; N],
+    writers: Cell<u64>,
 }
 
-impl PageDescriptor {
+impl<const N: usize> PageDescriptor<N> {
+    fn from_parts(buffer: NonNull<u8>, backing: PageBacking) -> Self {
+        Self {
+            buffer,
+            backing,
+            is_dirty: Cell::new(false),
+            readers: [const { Cell::new(0) }; N],
+            writers: Cell::new(0),
+        }
+    }
+
     /// Allocate a descriptor. Uses a pool slot if available, otherwise falls
     /// back to a heap allocation so the caller is never stalled.
-    fn new(pool: *mut PagePool) -> Self {
-        if let Some((slot, ptr)) = unsafe { (*pool).alloc() } {
-            return PageDescriptor {
-                buffer: NonNull::new(ptr).expect("pool returned null"),
-                backing: PageBacking::Pool { slot, pool },
-                is_dirty: Cell::new(false),
-            };
+    fn new(pool: &Rc<PagePool>) -> Self {
+        if let Some((slot, ptr)) = pool.alloc() {
+            return Self::from_parts(
+                NonNull::new(ptr).expect("pool returned null"),
+                PageBacking::Pool {
+                    slot,
+                    pool: Rc::clone(pool),
+                },
+            );
         }
         let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
         let ptr = unsafe { alloc(layout) };
-        PageDescriptor {
-            buffer: NonNull::new(ptr).expect("heap alloc failed"),
-            backing: PageBacking::Heap,
-            is_dirty: Cell::new(false),
-        }
+        Self::from_parts(
+            NonNull::new(ptr).expect("heap alloc failed"),
+            PageBacking::Heap,
+        )
     }
 }
 
-impl Drop for PageDescriptor {
+impl<const N: usize> Drop for PageDescriptor<N> {
     fn drop(&mut self) {
-        match self.backing {
-            PageBacking::Pool { slot, pool } => unsafe { (*pool).free(slot) },
+        match &self.backing {
+            PageBacking::Pool { slot, pool } => pool.free(*slot),
             PageBacking::Heap => {
                 let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
                 unsafe { dealloc(self.buffer.as_ptr(), layout) };
@@ -58,13 +71,21 @@ impl Drop for PageDescriptor {
 
 /// A cached page stays resident while any handle outside the cache exists.
 /// The last handle returns the buffer to its pool or frees its heap allocation.
-/// Pool-backed handles must be dropped before their owning pool is destroyed.
+/// Each pool-backed descriptor keeps its mapping alive until its last handle drops.
 #[derive(Clone)]
-pub struct Page(Rc<PageDescriptor>);
+pub struct Page<const N: usize>(Rc<PageDescriptor<N>>);
 
-impl Page {
-    pub fn new(pool: *mut PagePool) -> Page {
+impl<const N: usize> Page<N> {
+    pub fn new(pool: &Rc<PagePool>) -> Self {
         Page(Rc::new(PageDescriptor::new(pool)))
+    }
+
+    pub(super) fn readers(&self, slot: usize) -> &Cell<u8> {
+        &self.0.readers[slot]
+    }
+
+    pub(super) fn writers(&self) -> &Cell<u64> {
+        &self.0.writers
     }
 
     pub fn heap_backing(&self) -> bool {
@@ -92,7 +113,10 @@ impl Page {
         self.0.buffer.as_ptr()
     }
 
-    pub fn write_bytes(&self, offset: u64, data: *const u8, len: usize) {
+    /// # Safety
+    /// The source must be readable, non-overlapping, and fit at the page offset.
+    /// No live slot access or in-flight I/O may conflict with this write.
+    pub unsafe fn write_bytes(&self, offset: u64, data: *const u8, len: usize) {
         unsafe {
             std::ptr::copy_nonoverlapping(data, self.0.buffer.as_ptr().add(offset as usize), len);
         }
@@ -107,20 +131,28 @@ impl Page {
         self.0.is_dirty.set(false);
     }
 
+    pub fn mark_dirty(&self) {
+        self.0.is_dirty.set(true);
+    }
+
     /// Number of live handles, including the cache entry if resident.
     pub fn ref_count(&self) -> usize {
         Rc::strong_count(&self.0)
     }
 }
 
-impl PageCacheManager {
-    pub fn new(num_pages: usize) -> PageCacheManager {
+impl<const N: usize> PageCacheManager<N> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub fn new(num_pages: usize) -> Self {
         let pages_cache = S3Fifo::new(num_pages);
         PageCacheManager { pages: pages_cache }
     }
 
     /// Acquire the handle before trimming so the requested page stays resident.
-    pub fn get_page(&mut self, page_number: i64) -> Option<Page> {
+    pub fn get_page(&mut self, page_number: i64) -> Option<Page<N>> {
         let page = self.pages.get(&page_number).cloned();
         self.trim();
         page
@@ -128,7 +160,7 @@ impl PageCacheManager {
 
     /// Return the resident page, preserving its identity and any dirty data
     /// if the index is already cached.
-    pub fn insert(&mut self, page_idx: i64, page: Page) -> Page {
+    pub fn insert(&mut self, page_idx: i64, page: Page<N>) -> Page<N> {
         if let Some(existing) = self.pages.get(&page_idx).cloned() {
             self.trim();
             return existing;
@@ -143,7 +175,7 @@ impl PageCacheManager {
         self.pages.trim_with(Self::can_evict);
     }
 
-    fn can_evict(page: &Page) -> bool {
+    fn can_evict(page: &Page<N>) -> bool {
         page.ref_count() == 1 && !page.is_dirty()
     }
 }
@@ -154,14 +186,13 @@ mod tests {
 
     // Heap-backed pages exercise cache ownership without requiring mlock or
     // io_uring privileges, and do not depend on a separate pool's lifetime.
-    fn page() -> Page {
+    fn page() -> Page<8> {
         let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
         let buffer = NonNull::new(unsafe { alloc(layout) }).unwrap();
-        Page(Rc::new(PageDescriptor {
+        Page(Rc::new(PageDescriptor::from_parts(
             buffer,
-            backing: PageBacking::Heap,
-            is_dirty: Cell::new(false),
-        }))
+            PageBacking::Heap,
+        )))
     }
 
     #[test]
@@ -293,7 +324,7 @@ mod tests {
         cache.insert(0, page());
         let handle = cache.get_page(0).unwrap();
         let data = [42u8];
-        handle.write_bytes(0, data.as_ptr(), data.len());
+        unsafe { handle.write_bytes(0, data.as_ptr(), data.len()) };
         drop(handle);
 
         let _other = cache.insert(1, page());

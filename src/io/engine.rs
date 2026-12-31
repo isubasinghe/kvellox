@@ -88,6 +88,7 @@ impl Engine {
             .setup_single_issuer()
             .setup_coop_taskrun()
             .setup_taskrun_flag()
+            .setup_defer_taskrun() // we also should introduce a way to trigger manually.
             .setup_submit_all()
             .build(256)?;
         Ok(Engine { ring, count: 0, ring_cap: 256 })
